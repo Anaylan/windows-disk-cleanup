@@ -1,9 +1,14 @@
 # windows-disk-cleanup
 
+[![CI](https://github.com/Anaylan/windows-disk-cleanup/actions/workflows/ci.yml/badge.svg)](https://github.com/Anaylan/windows-disk-cleanup/actions/workflows/ci.yml)
+
 Safe, scheduled cleanup of the Windows system drive. It removes only data that
 regenerates on its own (temp files, logs, crash dumps, update caches, browser and app
 caches, old Recycle Bin items) and **reports**, without deleting, folders that look
 like leftovers from uninstalled programs.
+
+It also **watches where the space goes**. A weekly report shows which folders grew, and
+a desktop notification warns you when free space runs low or drops fast.
 
 PowerShell 5.1+, no external dependencies. Works with the built-in Windows PowerShell.
 
@@ -24,6 +29,19 @@ PowerShell 5.1+, no external dependencies. Works with the built-in Windows Power
 
 Only cache contents are removed. Passwords, history, cookies, sessions and offline
 data are never touched.
+
+## What it monitors
+
+| Step | What it does |
+|---|---|
+| `GrowthReport` | Each week, after cleanup, records the size of every folder on the system drive down to 5 levels (plus large files such as `pagefile.sys` or `.vhdx`) and compares it with the previous snapshot. `growthreport_*.txt` lists what grew by at least 500 MB. It names the most specific folder: when `C:\Users\you\AppData\Local\X` grew by 5 GB, you see that folder, not `C:\Users`. A full scan takes seconds and the snapshot is about 20 KB. |
+| `LowSpaceAlert` | Every run appends free space to `history.csv`. A Windows notification appears when free space falls below 20 GB or 10 %, or drops by 10 GB or more within a week. |
+
+The cleanup runs as `SYSTEM`, which cannot show anything on your desktop, so the
+installer adds a second, lightweight task, **Disk Space Alert**. It runs as the
+logged-on user at logon and once a day, only reads the history, and shows at most one
+notification per 24 hours. The cleanup task also starts it immediately when it detects
+a problem.
 
 ## Safety
 
@@ -55,6 +73,8 @@ Installer options:
 ```powershell
 .\Install-DiskCleanup.ps1 -DayOfWeek Saturday -At 03:00   # different schedule
 .\Install-DiskCleanup.ps1 -NoStartupTrigger               # weekly only, no boot run
+.\Install-DiskCleanup.ps1 -NoAlertTask                    # no desktop notifications
+.\Install-DiskCleanup.ps1 -AlertAt 18:00                  # daily notification check time
 .\Install-DiskCleanup.ps1 -OverwriteConfig                # replace the installed config
 .\Install-DiskCleanup.ps1 -Uninstall                      # remove the task and files (logs are kept)
 ```
@@ -106,6 +126,7 @@ whole default list, so copy the defaults from `Invoke-DiskCleanup.ps1`:
 ```powershell
 .\Invoke-DiskCleanup.ps1 -DryRun                    # preview
 .\Invoke-DiskCleanup.ps1 -Force                     # run every enabled step now
+.\Invoke-DiskCleanup.ps1 -AlertOnly                 # only check free-space thresholds
 .\Invoke-DiskCleanup.ps1 -ConfigPath .\my.json -LogDir D:\logs
 ```
 
@@ -123,6 +144,26 @@ steps are skipped and logged.
   the shaders are rebuilt.
 - It does not delete suspected leftovers of uninstalled programs. It only lists them in
   `orphans_*.txt` so you can review them.
+
+## Development
+
+CI runs on every push and pull request (`.github/workflows/ci.yml`, Windows PowerShell 5.1):
+
+- **PSScriptAnalyzer** with `PSScriptAnalyzerSettings.psd1`.
+- **Pester 5+** tests in `tests/`. Each test runs the real script in a separate
+  `powershell.exe -File` process, the same way the scheduled task does, against temporary
+  folders. The tests check the safety guarantees: old files are deleted and recent ones
+  kept, junctions are never followed, `-DryRun` deletes nothing, the once-per-interval
+  state works, the config next to the script is found, the growth report points at the
+  right folder, and the alert rules fire.
+
+Run them locally:
+
+```powershell
+Install-Module Pester, PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck
+Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1
+Invoke-Pester .\tests -Output Detailed
+```
 
 ## License
 

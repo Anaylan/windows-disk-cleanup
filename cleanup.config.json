@@ -20,7 +20,19 @@
     "RecycleBin": true,
     "ComponentStore": true,
     "OrphanReport": true,
-    "ExtraPaths": true
+    "ExtraPaths": true,
+    "GrowthReport": true,
+    "LowSpaceAlert": true
   },
-  "ExtraPaths": []
+  "ExtraPaths": [],
+  "GrowthScanRoots": ["%SystemDrive%\\"],
+  "GrowthScanDepth": 5,
+  "GrowthTrackMinMB": 50,
+  "GrowthMinDeltaMB": 500,
+  "GrowthTopN": 15,
+  "AlertMinFreeGB": 20,
+  "AlertMinFreePercent": 10,
+  "AlertMaxWeeklyDropGB": 10,
+  "AlertRepeatHours": 24,
+  "AlertToast": true
 }

@@ -33,13 +33,18 @@
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\Invoke-DiskCleanup.ps1 -DryRun
 #>
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Force',
+    Justification = 'Read in Test-Due through script scope.')]
 [CmdletBinding()]
 param(
     [string]$ConfigPath,
     [string]$LogDir,
     [switch]$DryRun,
     # Ignore the "last done" state and run every enabled step now.
-    [switch]$Force
+    [switch]$Force,
+    # Only check free-space thresholds and show a desktop notification (runs as the user;
+    # used by the 'Disk Space Alert' task). Deletes nothing, writes no log.
+    [switch]$AlertOnly
 )
 
 $ErrorActionPreference = 'Continue'
@@ -77,7 +82,23 @@ $script:Config = [ordered]@{
         ComponentStore       = $true
         OrphanReport         = $true
         ExtraPaths           = $true
+        GrowthReport         = $true
+        LowSpaceAlert        = $true
     }
+    # Growth monitoring: weekly size snapshot of folders (and large files) under these roots,
+    # compared with the previous snapshot to show WHAT grew.
+    GrowthScanRoots       = @('%SystemDrive%\')
+    GrowthScanDepth       = 5
+    GrowthTrackMinMB      = 50
+    GrowthMinDeltaMB      = 500
+    GrowthTopN            = 15
+    # Low-space alerts (0 disables a rule). AlertTaskName: user task that shows the notification.
+    AlertMinFreeGB        = 20
+    AlertMinFreePercent   = 10
+    AlertMaxWeeklyDropGB  = 10
+    AlertRepeatHours      = 24
+    AlertToast            = $true
+    AlertTaskName         = 'Disk Space Alert'
     # Paths: '{Profile}' = every user profile; %VAR% = environment variable; wildcards allowed.
     AppCaches             = @(
         @{ Name = 'Chrome'; Processes = @('chrome'); Paths = @(
@@ -196,7 +217,7 @@ function Merge-Config([string]$Path) {
     }
 }
 
-function Get-UserProfilePaths {
+function Get-UserProfilePath {
     if (-not $script:IsAdmin) { return @($env:USERPROFILE) }
     $paths = @()
     try {
@@ -302,7 +323,7 @@ function Clear-Directory {
     }
 }
 
-function Get-DirectoryStats([string]$Path) {
+function Get-DirectorySummary([string]$Path) {
     $size = [int64]0; $files = 0; $newest = [datetime]::MinValue
     $root = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if ($root -and $root -is [IO.DirectoryInfo] -and -not (Test-IsLink $root)) {
@@ -379,11 +400,11 @@ function Step-Temp {
     foreach ($p in (Resolve-TargetPath '{Profile}\AppData\Local\Temp')) { Clear-Directory $p 'Temp' $min }
 }
 
-function Step-WindowsLogs {
+function Step-WindowsLog {
     Clear-Directory (Join-Path $env:SystemRoot 'Logs') 'WindowsLogs' ([int]$script:Config.LogsMinAgeDays)
 }
 
-function Step-CrashDumps {
+function Step-CrashDump {
     $min = [int]$script:Config.CrashDumpsMinAgeDays
     $targets = @(
         (Join-Path $env:SystemRoot 'Minidump'),
@@ -405,18 +426,18 @@ function Step-UpdateCache {
 
 function Step-DeliveryOptimization {
     $cache = Join-Path $env:SystemRoot 'ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache'
-    $before = (Get-DirectoryStats $cache).Size
+    $before = (Get-DirectorySummary $cache).Size
     if ($DryRun) { Add-Stat 'DeliveryOptimization' $before 0 0; return }
     if (Get-Command Delete-DeliveryOptimizationCache -ErrorAction SilentlyContinue) {
         Delete-DeliveryOptimizationCache -Force -ErrorAction SilentlyContinue | Out-Null
     } else {
         Write-Log '[DeliveryOptimization] cmdlet unavailable, skipped' 'WARN'; return
     }
-    $after = (Get-DirectoryStats $cache).Size
+    $after = (Get-DirectorySummary $cache).Size
     Add-Stat 'DeliveryOptimization' ([math]::Max(0, $before - $after)) 0 0
 }
 
-function Step-AppCaches {
+function Step-AppCache {
     foreach ($app in $script:Config.AppCaches) {
         # Per-app MinAgeDays overrides the global CacheMinAgeDays.
         $min = if ($null -ne $app.MinAgeDays) { [int]$app.MinAgeDays } else { [int]$script:Config.CacheMinAgeDays }
@@ -481,7 +502,7 @@ function Step-ComponentStore {
     Add-Stat 'ComponentStore' ([math]::Max(0, (Get-FreeSpace) - $before)) 0 0
 }
 
-function Step-ExtraPaths {
+function Step-ExtraPath {
     foreach ($x in @($script:Config.ExtraPaths)) {
         if (-not $x -or -not $x.Path) { continue }
         $min = if ($null -ne $x.MinAgeDays) { [int]$x.MinAgeDays } else { 30 }
@@ -495,7 +516,7 @@ function ConvertTo-NameKey([string]$s) {
     return ($s.ToLowerInvariant() -replace '[^\p{L}\p{Nd}]', '')
 }
 
-function Get-InstalledNameKeys {
+function Get-InstalledNameKey {
     $keys = New-Object 'System.Collections.Generic.HashSet[string]'
     $add = { param($v) $k = ConvertTo-NameKey $v; if ($k.Length -ge 3) { [void]$keys.Add($k) } }
 
@@ -539,7 +560,7 @@ function Test-KnownName([string]$Name, $Keys) {
 }
 
 function Step-OrphanReport {
-    $installed = Get-InstalledNameKeys
+    $installed = Get-InstalledNameKey
     # For AppData/ProgramData, an existing Program Files folder also proves the app is present.
     $withProgramDirs = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList (, $installed)
     foreach ($pf in (Resolve-TargetPath '%ProgramFiles%') + (Resolve-TargetPath '%ProgramFiles(x86)%')) {
@@ -563,7 +584,7 @@ function Step-OrphanReport {
                 $name = $dir.Name
                 if (@($ignore | Where-Object { $name -like $_ }).Count -gt 0) { continue }
                 if (Test-KnownName $name $keys) { continue }
-                $st = Get-DirectoryStats $dir.FullName
+                $st = Get-DirectorySummary $dir.FullName
                 if ($st.Size -lt $minSize -or $st.Newest -gt $idleCut) { continue }
                 [pscustomobject]@{
                     SizeMB      = [math]::Round($st.Size / 1MB, 1)
@@ -586,10 +607,209 @@ function Step-OrphanReport {
     Write-Log ("[OrphanReport] {0} candidate folder(s), {1:N1} MB total -> {2}" -f $found.Count, [double]$total, $reportFile)
 }
 
+# ----------------------------------------------------------------------------- growth monitoring
+<#
+  One pass over the roots. Directory sizes are recorded down to $Depth levels (the root is
+  level 0); files larger than $MinBytes within that depth are recorded too (pagefile, VHDX...).
+  File sizes are summed per directory first and then added to each tracked ancestor once.
+  Links/junctions are not followed. Returns @{ path = bytes } for entries >= $MinBytes.
+#>
+function Get-SizeSnapshot {
+    param([string[]]$Roots, [int]$Depth, [int64]$MinBytes)
+    $paths = New-Object 'System.Collections.Generic.List[string]'
+    $sizes = New-Object 'System.Collections.Generic.List[long]'
+    foreach ($r in $Roots) {
+        $root = Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue
+        if (-not $root -or $root -isnot [IO.DirectoryInfo]) { continue }
+        $paths.Add($root.FullName); $sizes.Add(0)
+        $stack = New-Object 'System.Collections.Generic.Stack[object]'
+        $stack.Push(@($root, 0, [int[]]@($paths.Count - 1)))
+        while ($stack.Count -gt 0) {
+            $item = $stack.Pop()
+            $dir = $item[0]; $level = [int]$item[1]; $ancestors = [int[]]$item[2]
+            try { $entries = $dir.GetFileSystemInfos() } catch { continue }
+            $local = [long]0
+            foreach ($e in $entries) {
+                if (Test-IsLink $e) { continue }
+                if ($e -is [IO.DirectoryInfo]) {
+                    $childAncestors = $ancestors
+                    if ($level + 1 -le $Depth) {
+                        $paths.Add($e.FullName); $sizes.Add(0)
+                        $childAncestors = [int[]]($ancestors + ($paths.Count - 1))
+                    }
+                    $stack.Push(@($e, ($level + 1), $childAncestors))
+                } else {
+                    $local += $e.Length
+                    if ($level + 1 -le $Depth -and $e.Length -ge $MinBytes) {
+                        $paths.Add($e.FullName); $sizes.Add($e.Length)
+                    }
+                }
+            }
+            if ($local -gt 0) { foreach ($i in $ancestors) { $sizes[$i] += $local } }
+        }
+    }
+    $snapshot = @{}
+    for ($i = 0; $i -lt $paths.Count; $i++) {
+        if ($sizes[$i] -ge $MinBytes) { $snapshot[$paths[$i]] = $sizes[$i] }
+    }
+    return $snapshot
+}
+
+function Read-Snapshot([string]$File) {
+    $h = @{}
+    foreach ($row in (Import-Csv -LiteralPath $File -Encoding UTF8)) { $h[$row.Path] = [int64]$row.Bytes }
+    return $h
+}
+
+function Save-Snapshot($Snapshot, [string]$File) {
+    $Snapshot.GetEnumerator() | Sort-Object Name |
+        ForEach-Object { [pscustomobject]@{ Path = $_.Key; Bytes = $_.Value } } |
+        Export-Csv -LiteralPath $File -NoTypeInformation -Encoding UTF8
+}
+
+# Entries that grew by >= MinDelta. A parent is dropped when one of its children explains
+# >= 80% of its growth, so the report points at the most specific source.
+function Get-GrowthEntry($Previous, $Current, [int64]$MinDelta) {
+    $all = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($k in $Previous.Keys) { [void]$all.Add($k) }
+    foreach ($k in $Current.Keys) { [void]$all.Add($k) }
+    $rows = @(foreach ($p in $all) {
+        $now = if ($Current.ContainsKey($p)) { [int64]$Current[$p] } else { [int64]0 }
+        $was = if ($Previous.ContainsKey($p)) { [int64]$Previous[$p] } else { [int64]0 }
+        if (($now - $was) -ge $MinDelta) { [pscustomobject]@{ Path = $p; Delta = $now - $was; Size = $now } }
+    })
+    $result = foreach ($r in $rows) {
+        $prefix = $r.Path.TrimEnd('\') + '\'
+        $child = $rows | Where-Object {
+            $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and $_.Delta -ge 0.8 * $r.Delta
+        } | Select-Object -First 1
+        if (-not $child) { $r }
+    }
+    return @($result | Sort-Object Delta -Descending)
+}
+
+function Get-LatestSnapshotFile {
+    return Get-ChildItem -LiteralPath $script:Config.LogDir -Filter 'growth_*.csv' -File -ErrorAction SilentlyContinue |
+        Sort-Object Name | Select-Object -Last 1
+}
+
+function Step-GrowthReport {
+    $cfg = $script:Config
+    $roots = @($cfg.GrowthScanRoots | ForEach-Object { Resolve-TargetPath $_ })
+    $minTrack = [int64]$cfg.GrowthTrackMinMB * 1MB
+    $current = Get-SizeSnapshot -Roots $roots -Depth ([int]$cfg.GrowthScanDepth) -MinBytes $minTrack
+    $prevFile = Get-LatestSnapshotFile
+    if (-not $DryRun) {
+        Save-Snapshot $current (Join-Path $cfg.LogDir ('growth_{0:yyyyMMdd_HHmmss}.csv' -f (Get-Date)))
+    }
+    if (-not $prevFile) {
+        Write-Log "[GrowthReport] first snapshot ($($current.Count) entries); growth is reported from the next run"
+        return
+    }
+    $previous = Read-Snapshot $prevFile.FullName
+    $days = ((Get-Date) - $prevFile.LastWriteTime).TotalDays
+    $rows = @(Get-GrowthEntry $previous $current ([int64]$cfg.GrowthMinDeltaMB * 1MB) | Select-Object -First ([int]$cfg.GrowthTopN))
+
+    $reportFile = Join-Path $cfg.LogDir ('growthreport_{0:yyyyMMdd_HHmmss}.txt' -f (Get-Date))
+    $header = @(
+        ('What grew on {0} since {1:yyyy-MM-dd HH:mm} ({2:N1} days). Threshold: +{3} MB.' -f ($roots -join ', '), $prevFile.LastWriteTime, $days, $cfg.GrowthMinDeltaMB),
+        'Only the most specific folder is listed when one subfolder explains most of the growth.', ''
+    )
+    $body = if ($rows.Count) {
+        $rows | Select-Object @{ n = 'Growth'; e = { '+' + (Format-Size $_.Delta) } }, @{ n = 'Now'; e = { Format-Size $_.Size } }, Path |
+            Format-Table -AutoSize | Out-String -Width 400
+    } else { 'No significant growth.' }
+    if (-not $DryRun) { ($header + $body) | Set-Content -LiteralPath $reportFile -Encoding UTF8 }
+    Write-Log ("[GrowthReport] {0} growing location(s) over {1:N1} days{2}" -f $rows.Count, $days, $(if ($DryRun) { '' } else { " -> $reportFile" }))
+    foreach ($r in ($rows | Select-Object -First 5)) { Write-Log ("[GrowthReport]   +{0,-10} {1}" -f (Format-Size $r.Delta), $r.Path) }
+}
+
+# ----------------------------------------------------------------------------- free-space history & alerts
+function Get-HistoryFile { return Join-Path $script:Config.LogDir 'history.csv' }
+
+function Get-SystemDriveInfo { return [IO.DriveInfo]::new([string]$script:Config.SystemDrive) }
+
+function Add-HistoryRecord {
+    if ($DryRun) { return }
+    $file = Get-HistoryFile
+    $di = Get-SystemDriveInfo
+    if (-not (Test-Path -LiteralPath $file)) { 'Timestamp,FreeBytes,TotalBytes' | Set-Content -LiteralPath $file -Encoding UTF8 }
+    ('{0},{1},{2}' -f (Get-Date).ToString('o'), $di.AvailableFreeSpace, $di.TotalSize) | Add-Content -LiteralPath $file -Encoding UTF8
+}
+
+function Get-SpaceAlert {
+    $cfg = $script:Config
+    $di = Get-SystemDriveInfo
+    $free = $di.AvailableFreeSpace
+    $drive = $cfg.SystemDrive
+    $alerts = @()
+    if ([double]$cfg.AlertMinFreeGB -gt 0 -and $free -lt [double]$cfg.AlertMinFreeGB * 1GB) {
+        $alerts += "Only $(Format-Size $free) free on $drive (threshold $($cfg.AlertMinFreeGB) GB)."
+    }
+    $pct = 100.0 * $free / [math]::Max([double]1, [double]$di.TotalSize)
+    if ([double]$cfg.AlertMinFreePercent -gt 0 -and $pct -lt [double]$cfg.AlertMinFreePercent) {
+        $alerts += ('Only {0:N1}% free on {1} (threshold {2}%).' -f $pct, $drive, $cfg.AlertMinFreePercent)
+    }
+    $file = Get-HistoryFile
+    if ([double]$cfg.AlertMaxWeeklyDropGB -gt 0 -and (Test-Path -LiteralPath $file)) {
+        $now = Get-Date
+        $base = Import-Csv -LiteralPath $file -Encoding UTF8 | ForEach-Object {
+            try {
+                [pscustomobject]@{
+                    Time = [datetime]::Parse($_.Timestamp, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+                    Free = [int64]$_.FreeBytes
+                }
+            } catch { }
+        } | Where-Object { $_.Time -le $now.AddDays(-6) -and $_.Time -ge $now.AddDays(-14) } |
+            Sort-Object Time | Select-Object -Last 1
+        if ($base) {
+            $drop = $base.Free - $free
+            if ($drop -ge [double]$cfg.AlertMaxWeeklyDropGB * 1GB) {
+                $alerts += ('Free space on {0} dropped by {1} in {2:N0} days. See growthreport_*.txt in {3}.' -f $drive, (Format-Size $drop), ($now - $base.Time).TotalDays, $cfg.LogDir)
+            }
+        }
+    }
+    return $alerts
+}
+
+function Show-Toast([string]$Title, [string]$Text) {
+    try {
+        $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+        $nodes = $xml.GetElementsByTagName('text')
+        [void]$nodes.Item(0).AppendChild($xml.CreateTextNode($Title))
+        [void]$nodes.Item(1).AppendChild($xml.CreateTextNode($Text))
+        # AppUserModelID of Windows PowerShell: always registered, so the toast is allowed.
+        $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show(
+            [Windows.UI.Notifications.ToastNotification]::new($xml))
+        return $true
+    } catch { return $false }
+}
+
+# User-context mode: evaluate thresholds, print alerts, show at most one toast per AlertRepeatHours.
+function Invoke-AlertOnly {
+    if (-not $script:Config.Tasks['LowSpaceAlert']) { return }
+    $alerts = @(Get-SpaceAlert)
+    if ($alerts.Count -eq 0) { return }
+    $alerts | ForEach-Object { Write-Output $_ }
+    if (-not $script:Config.AlertToast) { return }
+    $stamp = Join-Path $env:LOCALAPPDATA 'DiskCleanup\last_alert.txt'
+    if (Test-Path -LiteralPath $stamp) {
+        $age = (Get-Date) - (Get-Item -LiteralPath $stamp).LastWriteTime
+        if ($age.TotalHours -lt [double]$script:Config.AlertRepeatHours) { return }
+    }
+    if (Show-Toast "Low disk space on $($script:Config.SystemDrive)" ($alerts -join ' ')) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stamp) | Out-Null
+        Set-Content -LiteralPath $stamp -Value (Get-Date).ToString('o') -Encoding UTF8
+    }
+}
+
 # ----------------------------------------------------------------------------- main
 Merge-Config $ConfigPath
 if ($LogDir) { $script:Config.LogDir = $LogDir }
 $script:Config.LogDir = [Environment]::ExpandEnvironmentVariables([string]$script:Config.LogDir)
+if ($AlertOnly) { Invoke-AlertOnly; exit 0 }
 New-Item -ItemType Directory -Force -Path $script:Config.LogDir | Out-Null
 $script:LogFile = Join-Path $script:Config.LogDir ('cleanup_{0:yyyyMMdd_HHmmss}.log' -f (Get-Date))
 
@@ -597,27 +817,41 @@ $mutex = New-Object Threading.Mutex($false, 'Global\DiskCleanup_Invoke')
 if (-not $mutex.WaitOne(0)) { Write-Log 'Another cleanup run is in progress, exiting.' 'WARN'; exit 0 }
 
 try {
-    $script:Profiles = Get-UserProfilePaths
+    $script:Profiles = Get-UserProfilePath
     Read-CleanupState
     $freeBefore = Get-FreeSpace
     Write-Log ("Disk cleanup start. DryRun={0}, Admin={1}, Profiles={2}, Free on {3}: {4}" -f `
         [bool]$DryRun, $script:IsAdmin, ($script:Profiles -join '; '), $script:Config.SystemDrive, (Format-Size $freeBefore))
 
     Invoke-Step 'Temp'                 { Step-Temp }
-    Invoke-Step 'WindowsLogs'          { Step-WindowsLogs } -RequiresAdmin
-    Invoke-Step 'CrashDumps'           { Step-CrashDumps }
+    Invoke-Step 'WindowsLogs'          { Step-WindowsLog } -RequiresAdmin
+    Invoke-Step 'CrashDumps'           { Step-CrashDump }
     Invoke-Step 'UpdateCache'          { Step-UpdateCache } -RequiresAdmin
     Invoke-Step 'DeliveryOptimization' { Step-DeliveryOptimization } -RequiresAdmin
-    Invoke-Step 'AppCaches'            { Step-AppCaches } -PerItemState
+    Invoke-Step 'AppCaches'            { Step-AppCache } -PerItemState
     Invoke-Step 'RecycleBin'           { Step-RecycleBin }
-    Invoke-Step 'ExtraPaths'           { Step-ExtraPaths }
+    Invoke-Step 'ExtraPaths'           { Step-ExtraPath }
     Invoke-Step 'ComponentStore'       { Step-ComponentStore } -RequiresAdmin
     Invoke-Step 'OrphanReport'         { Step-OrphanReport }
+    Invoke-Step 'GrowthReport'         { Step-GrowthReport }   # after cleanup: compare like with like
 
-    # log rotation
+    Add-HistoryRecord
+    if ($script:Config.Tasks['LowSpaceAlert']) {
+        $alerts = @(Get-SpaceAlert)
+        foreach ($a in $alerts) { Write-Log "[LowSpaceAlert] $a" 'WARN' }
+        # The cleanup runs as SYSTEM and cannot show UI: start the user-context alert task.
+        if ($alerts.Count -and -not $DryRun -and $script:Config.AlertTaskName -and
+            (Get-ScheduledTask -TaskName $script:Config.AlertTaskName -ErrorAction SilentlyContinue)) {
+            Start-ScheduledTask -TaskName $script:Config.AlertTaskName -ErrorAction SilentlyContinue
+        }
+    }
+
+    # log rotation (keeps the history and the latest snapshot whatever their age)
     $logCut = (Get-Date).AddDays(-[int]$script:Config.LogRetentionDays)
+    $keep = @((Get-HistoryFile), ((Get-LatestSnapshotFile) | ForEach-Object { $_.FullName }))
     Get-ChildItem -LiteralPath $script:Config.LogDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTime -lt $logCut } | Remove-Item -Force -ErrorAction SilentlyContinue
+        Where-Object { $_.LastWriteTime -lt $logCut -and $keep -notcontains $_.FullName } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
 
     $verb = if ($DryRun) { 'would free' } else { 'freed' }
     Write-Log '----- summary -----'
