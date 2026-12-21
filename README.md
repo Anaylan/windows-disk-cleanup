@@ -40,7 +40,7 @@ data are never touched.
 Run in an **elevated** PowerShell:
 
 ```powershell
-git clone https://github.com/<you>/windows-disk-cleanup.git
+git clone https://github.com/Anaylan/windows-disk-cleanup.git
 cd windows-disk-cleanup
 
 # 1. See what would be removed (nothing is deleted)
