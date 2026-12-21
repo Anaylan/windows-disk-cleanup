@@ -1,0 +1,26 @@
+{
+  "_comment": "Overrides for Invoke-DiskCleanup.ps1. Any key left out uses the built-in default. Paths: {Profile} = every user profile, %VAR% = environment variable, wildcards allowed.",
+  "LogDir": "%ProgramData%\\DiskCleanup\\Logs",
+  "LogRetentionDays": 90,
+  "TempMinAgeDays": 7,
+  "LogsMinAgeDays": 30,
+  "CrashDumpsMinAgeDays": 14,
+  "UpdateCacheMinAgeDays": 10,
+  "RecycleBinMinAgeDays": 30,
+  "CacheMinAgeDays": 0,
+  "OrphanMinSizeMB": 50,
+  "OrphanMinIdleDays": 30,
+  "Tasks": {
+    "Temp": true,
+    "WindowsLogs": true,
+    "CrashDumps": true,
+    "UpdateCache": true,
+    "DeliveryOptimization": true,
+    "AppCaches": true,
+    "RecycleBin": true,
+    "ComponentStore": true,
+    "OrphanReport": true,
+    "ExtraPaths": true
+  },
+  "ExtraPaths": []
+}
